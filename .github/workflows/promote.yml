@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: MIT
+# Mycelium reusable workflow (RFC-0003 §1, §2).
+# Called by the `myc-*` caller stubs that `myc init` scaffolds.
+name: myc-promote
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: environment branch to promote into
+        type: string
+        required: true
+
+# Read-only GITHUB_TOKEN; the fast-forward push uses the App token (D22).
+permissions:
+  contents: read
+
+jobs:
+  # The GitHub merge button cannot fast-forward — merge, squash, and rebase all
+  # mint new SHAs. So the PR is the review and gate surface, and the advance is
+  # this push. One commit SHA therefore walks the whole chain, which is what
+  # keeps SHA-keyed artifacts reusable at every tier (RFC-0003 §1).
+  promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: promote-${{ inputs.target }}
+    steps:
+      - uses: actions/create-github-app-token@v2
+        id: app
+        with:
+          app-id: ${{ vars.MYC_APP_ID }}
+          private-key: ${{ secrets.MYC_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token }}
+
+      - name: Verify the hop is a fast-forward
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          source_branch=$(git rev-parse --abbrev-ref HEAD)
+          git fetch origin "$TARGET" || { echo "::error::$TARGET does not exist"; exit 1; }
+          if ! git merge-base --is-ancestor "origin/$TARGET" HEAD; then
+            echo "::error::$TARGET is not an ancestor of $source_branch — not a fast-forward."
+            echo "::error::Something landed on $TARGET out of band; reconcile before promoting."
+            exit 1
+          fi
+
+      - name: Fast-forward the target
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          git push origin HEAD:"$TARGET"
+          echo "::notice title=Mycelium::promoted $(git rev-parse --short HEAD) into $TARGET"

@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: MIT
+# Mycelium reusable workflow (RFC-0003 §5).
+# Called by the `myc-*` caller stubs that `myc init` scaffolds.
+name: myc-drift-detect
+
+on:
+  workflow_call:
+    inputs:
+      role:
+        description: master | subproject
+        type: string
+        required: true
+
+# Read-only: a drift issue is filed with the App token, which carries
+# issues:write from the manifest (RFC-0003 §6).
+permissions:
+  contents: read
+
+jobs:
+  # This is the evidence behind the build-once mitigation in DESIGN §7: if the
+  # ancestry chain holds, the same SHA really is at every tier, and artifacts
+  # keyed by SHA really are reusable. If it stops holding, the model is broken
+  # and the next promotion will fail — better to find out on a schedule.
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Assert the tier chain
+        id: audit
+        run: |
+          set -euo pipefail
+          tiers="$(git branch -r --format='%(refname:lstrip=3)' | tr '\n' ' ')"
+          failed=0
+          prev=""
+          for tier in main staging dev; do
+            case " $tiers " in *" $tier "*) ;; *) continue ;; esac
+            if [ -n "$prev" ]; then
+              if ! git merge-base --is-ancestor "origin/$prev" "origin/$tier"; then
+                echo "::error::$prev is not an ancestor of $tier — the promotion chain has diverged"
+                failed=1
+              fi
+            fi
+            prev="$tier"
+          done
+          exit "$failed"

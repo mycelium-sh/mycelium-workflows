@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: MIT
+# Mycelium reusable workflow (RFC-0003 §3).
+# Called by the `myc-*` caller stubs that `myc init` scaffolds.
+name: myc-notify-master
+
+on:
+  workflow_call:
+    inputs:
+      master:
+        description: owner/repo of the network master
+        type: string
+        required: true
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/create-github-app-token@v2
+        id: app
+        with:
+          app-id: ${{ vars.MYC_APP_ID }}
+          private-key: ${{ secrets.MYC_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.master }}
+      # Payload is deliberately minimal: 4 of the 10 allowed properties. Pass a
+      # SHA, let the handler fetch the rest — the 65KB cap makes rich payloads a
+      # design smell (RFC-0003 §3).
+      - name: Dispatch to the master
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${{ inputs.master }}/dispatches" \
+            -f event_type=myc-env-push \
+            -F client_payload[repo]="${{ github.repository }}" \
+            -F client_payload[sha]="${{ github.sha }}" \
+            -F client_payload[ref]="${{ github.ref_name }}" \
+            -F client_payload[actor]="${{ github.actor }}"

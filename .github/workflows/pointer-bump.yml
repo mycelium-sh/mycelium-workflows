@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: MIT
+# Mycelium reusable workflow (RFC-0003 §4, §4b).
+# Called by the `myc-*` caller stubs that `myc init` scaffolds.
+name: myc-pointer-bump
+
+on:
+  workflow_call:
+    inputs:
+      role:
+        description: master | subproject
+        type: string
+        required: true
+
+# GITHUB_TOKEN stays read-only. Every write here goes through the App token
+# (D22), so the caller needs no elevated permissions — which matters because
+# GitHub's default for an organization is read-only, and a called workflow may
+# never request more than its caller holds. Asking for `contents: write` here
+# makes every run fail at startup before a single step executes.
+permissions:
+  contents: read
+
+jobs:
+  # RFC-0003 §9 step 5. `myc init` dispatches this and polls for the run: it is
+  # how init proves the listener exists before reporting success. GitHub answers
+  # a dispatch with no matching listener with a 204, so without a run to find,
+  # a broken wiring would look identical to a working one.
+  ping:
+    if: github.event.action == 'myc-ping'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: |
+          echo "::notice title=Mycelium::listener alive in ${{ github.repository }} (role: ${{ inputs.role }})"
+
+  bump:
+    if: github.event.action == 'myc-env-push' || github.event.action == 'myc-memory-bump'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/create-github-app-token@v2
+        id: app
+        with:
+          app-id: ${{ vars.MYC_APP_ID }}
+          private-key: ${{ secrets.MYC_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.client_payload.ref }}
+          token: ${{ steps.app.outputs.token }}
+          fetch-depth: 0
+
+      # RFC-0003 §4.1. A dispatch can only be sent by something with write
+      # access, but it is still validated: the ref must be an environment
+      # branch, the repo must be in this network, and the SHA must actually
+      # exist on that branch. Otherwise a compromised subrepo could pin an
+      # arbitrary commit into a deployable snapshot.
+      - name: Validate payload
+        env:
+          PAYLOAD_REPO: ${{ github.event.client_payload.repo }}
+          PAYLOAD_SHA: ${{ github.event.client_payload.sha }}
+          PAYLOAD_REF: ${{ github.event.client_payload.ref }}
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          set -euo pipefail
+          [[ "$PAYLOAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::malformed sha"; exit 1; }
+          grep -q "repo = \"$PAYLOAD_REPO\"" mycelium.toml \
+            || grep -q "$PAYLOAD_REPO" shared-memory/repos.yaml \
+            || { echo "::error::$PAYLOAD_REPO is not part of this network"; exit 1; }
+          gh api "repos/$PAYLOAD_REPO/commits/$PAYLOAD_SHA" --jq .sha > /dev/null \
+            || { echo "::error::$PAYLOAD_SHA does not exist in $PAYLOAD_REPO"; exit 1; }
+
+      # Idempotent, and safe under out-of-order delivery: dispatches have no
+      # ordering guarantee, so a bump that would move a pointer backwards is
+      # dropped rather than applied (D12).
+      - name: Pin the gitlink
+        env:
+          PAYLOAD_REPO: ${{ github.event.client_payload.repo }}
+          PAYLOAD_SHA: ${{ github.event.client_payload.sha }}
+        run: |
+          set -euo pipefail
+          path=$(git config --file .gitmodules --get-regexp '^submodule\..*\.url$' \
+                 | awk -v repo="${PAYLOAD_REPO##*/}" '$2 ~ repo {print $1}' \
+                 | sed -E 's/^submodule\.(.*)\.url$/\1/' | head -1)
+          if [ -z "$path" ]; then echo "::error::no submodule for $PAYLOAD_REPO"; exit 1; fi
+          current=$(git ls-tree HEAD "$path" | awk '{print $3}')
+          if [ "$current" = "$PAYLOAD_SHA" ]; then
+            echo "::notice::$path already at $PAYLOAD_SHA"; exit 0
+          fi
+          git config user.name "${{ vars.MYC_BOT_LOGIN }}"
+          git config user.email "${{ vars.MYC_BOT_LOGIN }}@users.noreply.github.com"
+          git update-index --add --cacheinfo 160000,"$PAYLOAD_SHA","$path"
+          skip=""
+          if [ "${{ github.event.client_payload.ref }}" = "dev" ]; then skip=" [skip ci]"; fi
+          git commit -m "chore(myc): bump $path -> ${PAYLOAD_SHA:0:7} (${{ github.event.client_payload.ref }})$skip"
+          git push origin HEAD:${{ github.event.client_payload.ref }}

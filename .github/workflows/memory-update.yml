@@ -1,0 +1,233 @@
+# SPDX-License-Identifier: MIT
+# Mycelium reusable workflow (RFC-0002 §2).
+# Called by the `myc-*` caller stubs that `myc init` scaffolds.
+name: myc-memory-update
+
+on:
+  workflow_call:
+    inputs:
+      subproject:
+        description: which subproject's digest this run may write
+        type: string
+        required: true
+      memory_repo:
+        description: owner/repo of the shared-memory repository
+        type: string
+        required: true
+      agent:
+        description: claude or codex
+        type: string
+        default: claude
+
+permissions:
+  contents: read
+
+env:
+  MEMORY_DIR: memory-checkout
+
+jobs:
+  # 1. Deterministic tier. No model runs here, so these facts cannot be
+  #    hallucinated and cannot go stale: they are rebuilt from source every run
+  #    (RFC-0002 §1, "regenerate mechanical facts, curate judgments").
+  regenerate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.memory_repo }}
+          path: ${{ env.MEMORY_DIR }}
+      - name: Install myc
+        run: cargo install --locked --git https://github.com/mycelium-sh/mycelium myc
+      - name: Rebuild the generated tier
+        run: |
+          set -euo pipefail
+          myc memory regen "${{ inputs.subproject }}" \
+            --source source \
+            --path "$MEMORY_DIR"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: memory-generated
+          path: ${{ env.MEMORY_DIR }}/generated/
+          retention-days: 1
+
+  # 2. Holds a model key and NO write credential. Its product is a patch
+  #    artifact, never a push. That split is the containment boundary: the
+  #    source diff is attacker-controllable, so a prompt injection here can at
+  #    worst produce a malicious patch — which then still has to survive the
+  #    evaluator, the poison lint, and a human (RFC-0002 §2).
+  propose:
+    needs: regenerate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          fetch-depth: 2 # the diff that triggered this run
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.memory_repo }}
+          path: ${{ env.MEMORY_DIR }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: memory-generated
+          path: ${{ env.MEMORY_DIR }}/generated/
+      - name: Install myc
+        run: cargo install --locked --git https://github.com/mycelium-sh/mycelium myc
+
+      - name: Propose a memory update
+        env:
+          # Injected per-invocation rather than job-level: this workflow checks
+          # out foreign code, and a job-level key is readable by anything that
+          # runs in it.
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CODEX_API_KEY: ${{ secrets.CODEX_API_KEY }}
+        run: |
+          set -euo pipefail
+          myc memory prompt --kind propose \
+            --subproject "${{ inputs.subproject }}" \
+            --repo "${{ github.repository }}" \
+            --memory-path "$MEMORY_DIR" > /tmp/propose.md
+          cd "$MEMORY_DIR"
+          if [ "${{ inputs.agent }}" = "codex" ]; then
+            codex exec --sandbox workspace-write "$(cat /tmp/propose.md)"
+          else
+            claude -p "$(cat /tmp/propose.md)" \
+              --permission-mode acceptEdits \
+              --max-turns 30 \
+              --allowedTools 'Read,Grep,Glob,Edit,Write'
+          fi
+
+      # The patch, not the checkout, is what moves between jobs — so the job
+      # that can write has nothing but a diff to apply.
+      - name: Capture the patch
+        run: |
+          set -euo pipefail
+          cd "$MEMORY_DIR"
+          git add -A
+          git diff --cached > /tmp/memory.patch
+          if [ ! -s /tmp/memory.patch ]; then
+            echo "::notice title=Mycelium::no memory change proposed; nothing to review"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: memory-patch
+          path: /tmp/memory.patch
+          retention-days: 1
+
+  # 3. A second model, cross-vendor where both keys exist (D15), judges the
+  #    patch before it becomes a PR. The failure this catches is laundering: a
+  #    plausible, well-formatted, wrong claim passing review because it looks
+  #    like every other line. Uncertainty resolves to `revise`.
+  evaluate:
+    needs: propose
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      verdict: ${{ steps.judge.outputs.verdict }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          fetch-depth: 2
+      - uses: actions/download-artifact@v4
+        with:
+          name: memory-patch
+          path: /tmp/patch
+      - name: Install myc
+        run: cargo install --locked --git https://github.com/mycelium-sh/mycelium myc
+      - name: Judge the patch
+        id: judge
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CODEX_API_KEY: ${{ secrets.CODEX_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ ! -s /tmp/patch/memory.patch ]; then
+            echo "verdict=empty" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          myc memory prompt --kind evaluate > /tmp/rubric.md
+          {
+            cat /tmp/rubric.md
+            echo; echo '## Source diff'; echo
+            git -C source diff HEAD~1 HEAD || true
+            echo; echo '## Proposed memory patch'; echo
+            cat /tmp/patch/memory.patch
+            echo; echo 'End with a line: VERDICT: approve  or  VERDICT: revise'
+          } > /tmp/judge.md
+          # Cross-vendor by preference (D15): a jailbreak that fools the writer
+          # is less likely to fool a different vendor's judge.
+          if [ -n "${CODEX_API_KEY:-}" ] && [ "${{ inputs.agent }}" != "codex" ]; then
+            codex exec --sandbox read-only "$(cat /tmp/judge.md)" | tee /tmp/verdict.txt
+          else
+            claude -p "$(cat /tmp/judge.md)" --max-turns 10 | tee /tmp/verdict.txt
+          fi
+          if grep -qiE '^VERDICT:[[:space:]]*approve' /tmp/verdict.txt; then
+            echo "verdict=approve" >> "$GITHUB_OUTPUT"
+          else
+            echo "verdict=revise" >> "$GITHUB_OUTPUT"
+          fi
+
+  # 4. Holds a write credential and NO model key — the other half of the split.
+  #    Opens exactly one PR per run (RFC-0002 §2); the memory repo's own checks
+  #    then gate the merge.
+  open-pr:
+    needs: [propose, evaluate]
+    if: needs.evaluate.outputs.verdict == 'approve'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/create-github-app-token@v2
+        id: app
+        with:
+          app-id: ${{ vars.MYC_APP_ID }}
+          private-key: ${{ secrets.MYC_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.memory_repo }}
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.memory_repo }}
+          token: ${{ steps.app.outputs.token }}
+          path: ${{ env.MEMORY_DIR }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: memory-patch
+          path: /tmp/patch
+
+      - name: Open the memory PR
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          set -euo pipefail
+          cd "$MEMORY_DIR"
+          git apply --index /tmp/patch/memory.patch
+          # The branch name carries the subproject: the memory repo's checks
+          # read it to enforce single-writer (RFC-0002 §1).
+          branch="memory/${{ inputs.subproject }}/${{ github.run_id }}"
+          git config user.name "${{ vars.MYC_BOT_LOGIN }}"
+          git config user.email "${{ vars.MYC_BOT_LOGIN }}@users.noreply.github.com"
+          git checkout -b "$branch"
+          git commit -m "memory(${{ inputs.subproject }}): update after ${{ github.sha }}"
+          git push origin "$branch"
+          cat > /tmp/body.md <<'BODY'
+          Proposed by the memory pipeline.
+          Source commit: ${{ github.sha }}
+          Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+          The evaluator approved this patch. The memory repo's own checks —
+          poison lint, size caps, provenance, single-writer — gate the merge.
+          BODY
+          gh pr create \
+            --repo "${{ inputs.memory_repo }}" \
+            --head "$branch" \
+            --label memory-update \
+            --title "memory(${{ inputs.subproject }}): update after ${{ github.sha }}" \
+            --body-file /tmp/body.md
